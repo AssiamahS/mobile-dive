@@ -1,0 +1,74 @@
+name: adhoc
+on:
+  push:
+    branches: [main]
+    paths: ['iOS/**', 'Tools/**', '.github/workflows/adhoc.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+      BUNDLE: com.djsly.mobiledive
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          brew install xcodegen
+          rustup toolchain install 1.95.0
+          rustup target add --toolchain 1.95.0 aarch64-apple-ios
+          echo "RUSTUP_TOOLCHAIN=1.95.0" >> "$GITHUB_ENV"
+      - name: Prepare project
+        run: FLIGHT_FETCH_LOCKED=1 bash Tools/prepare.sh
+      - name: Archive (unsigned)
+        working-directory: build/TestFlight/src
+        run: |
+          set -o pipefail
+          xcodebuild archive -project MobileDive.xcodeproj -scheme MobileDive -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$GITHUB_WORKSPACE/build/app.xcarchive" \
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" | tail -200
+      - name: Embed entitlements
+        run: |
+          # an unsigned archive carries no entitlements, so sign ad hoc with them before export
+          APP=build/app.xcarchive/Products/Applications/MobileDive.app
+          SRC=build/TestFlight/src
+          sign() {
+            sed -e 's/\$(AppIdentifierPrefix)/QGMAWHX827./g' -e "s/\$(PRODUCT_BUNDLE_IDENTIFIER)/$3/g" "$2" > "$RUNNER_TEMP/e.plist"
+            codesign --force --sign - --entitlements "$RUNNER_TEMP/e.plist" "$1"
+          }
+          find "$APP" -name '*.framework' -type d -exec codesign --force --sign - {} \;
+          sign "$APP/PlugIns/MobileDiveRoute.appex" "$SRC/Flight.entitlements" "$BUNDLE.route"
+          codesign --force --sign - "$APP/PlugIns/DiveControls.appex"
+          sign "$APP" "$SRC/MobileDive.entitlements" "$BUNDLE"
+          codesign -d --entitlements - "$APP" | grep -q packet-tunnel-provider
+      - name: Export ad hoc IPA (cloud signing)
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          printf '%s' "$ASC_KEY_P8" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          xcodebuild -exportArchive -archivePath build/app.xcarchive -exportOptionsPlist iOS/ExportOptionsAdHoc.plist \
+            -exportPath build/adhoc -allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+      - name: Publish install page
+        run: |
+          base="https://assiamahs.github.io/mobile-dive"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir site && cp build/adhoc/*.ipa site/MobileDive.ipa
+          cat > site/manifest.plist <<EOF2
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict><key>items</key><array><dict>
+          <key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>$base/MobileDive.ipa</string></dict></array>
+          <key>metadata</key><dict><key>bundle-identifier</key><string>$BUNDLE</string><key>bundle-version</key><string>1.0</string><key>kind</key><string>software</string><key>title</key><string>Mobile Dive</string></dict>
+          </dict></array></dict></plist>
+          EOF2
+          echo "<!doctype html><meta name=viewport content='width=device-width'><body style='font:20px -apple-system;padding:40px'><h1>Mobile Dive</h1><p>Build $GITHUB_RUN_NUMBER</p><a href='itms-services://?action=download-manifest&url=$base/manifest.plist'>Install</a></body>" > site/index.html
+          cd site && git init -q -b gh-pages && git add . && git commit -qm "build $GITHUB_RUN_NUMBER"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" gh-pages
